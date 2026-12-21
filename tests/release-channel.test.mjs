@@ -127,6 +127,35 @@ async function withFork(run,{branch="main"}={}){
   }finally{rmSync(directory,{recursive:true,force:true});}
 }
 
+test("Auto Sync keeps fork config across fast-forward, conflict and deletion",async()=>{
+  await withFork(async({git,upstream,origin,checkout,commit})=>{
+    const path=`${GAME_DIRECTORY}/cloud-save-config.json`;
+    const sync=()=>syncRelease({cwd:checkout,upstream,branch:"main",defaultBranch:"main"});
+    mkdirSync(join(upstream,GAME_DIRECTORY));
+    writeFileSync(join(upstream,path),"original");
+    git(upstream,"add",path);
+    commit("base");
+    git(upstream,"push",origin,"main");
+    for(const version of ["first","second",null]){
+      if(version)writeFileSync(join(upstream,path),version);
+      else git(upstream,"rm",path);
+      const release=commit("release "+version);
+      await sync();
+      assert.equal(git(origin,"show","main:"+path),"original");
+      assert.equal(git(origin,"show","main:game.txt"),"release "+version);
+      assert.equal(git(origin,"rev-parse","main^2"),release);
+      assert.equal((await sync()).updated,false);
+    }
+    git(checkout,"pull","--ff-only","origin","main");
+    writeFileSync(join(checkout,"game.txt"),"fork game");
+    git(checkout,"commit","-am","fork game");
+    git(checkout,"push","origin","main");
+    commit("other game");
+    await assert.rejects(sync(),/衝突/);
+    assert.equal(git(origin,"rev-parse","main"),git(checkout,"rev-parse","HEAD"));
+  });
+});
+
 test("Auto Sync fast-forwards the fork's default branch to the upstream release only",async()=>{
   await withFork(async({git,upstream,origin,checkout,initial,commit})=>{
     commit("unreleased B","dev");

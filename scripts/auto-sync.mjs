@@ -117,6 +117,7 @@ export async function runAutoSync(command,env=process.env){
       const result=await syncRelease({
         branch:state.syncBranch,
         defaultBranch:context.defaultBranch,
+        repository:context.repository,
         mergeUpstream:branch=>githubMergeUpstream(context.repository,branch),
       });
       console.log(result.reason);

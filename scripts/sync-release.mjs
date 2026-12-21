@@ -1,4 +1,8 @@
 import {execFileSync,spawnSync} from "node:child_process";
+import {mkdtempSync,rmSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {GAME_DIRECTORY} from "./game-content.mjs";
 import {UPSTREAM_REPOSITORY} from "./ci-policy.mjs";
 
 export const UPSTREAM_URL=`https://github.com/${UPSTREAM_REPOSITORY}.git`;
@@ -25,9 +29,30 @@ function pushFailure(error){
   return new Error(`無法更新自己的分支：${detail.trim()}`);
 }
 
-// Fast-forward the fork's default branch to the upstream release. A fork with
-// its own commits is merged like GitHub's Sync fork button; conflicts stop.
-export async function syncRelease({cwd=process.cwd(),branch,defaultBranch,upstream=UPSTREAM_URL,mergeUpstream=null}){
+const configPath=`${GAME_DIRECTORY}/cloud-save-config.json`;
+
+// Merge in memory, then replace only the config in a private Git index.
+// Keep both parents so the release is recognized on the next scheduled run.
+function mergeKeepingConfig(cwd,previous,target){
+  const result=spawnSync("git",["merge-tree","--write-tree","--name-only","-z",previous,target],{cwd,encoding:"utf8"});
+  if(![0,1].includes(result.status))throw result.error??new Error(result.stderr);
+  const [tree,...paths]=result.stdout.split("\0");
+  if(result.status===1 && (paths[0]!==configPath || paths[1]!=="")){
+    throw needsPlayer("其他檔案與上游有衝突，已停止同步。請手動合併並保留自己的 cloud-save-config.json。");
+  }
+  const dir=mkdtempSync(join(tmpdir(),"sync-index-"));
+  try{
+    const env={...process.env,GIT_INDEX_FILE:join(dir,"index")};
+    const git=(...args)=>execFileSync("git",args,{cwd,env,encoding:"utf8",stdio:"pipe"}).trim();
+    git("read-tree",tree);
+    git("restore","--staged",`--source=${previous}`,"--",configPath);
+    const merged=git("write-tree");
+    return git("-c","user.name=github-actions[bot]","-c","user.email=41898282+github-actions[bot]@users.noreply.github.com",
+      "commit-tree",merged,"-p",previous,"-p",target,"-m","Sync upstream release and keep fork cloud save configuration");
+  }finally{rmSync(dir,{recursive:true,force:true});}
+}
+
+export async function syncRelease({cwd=process.cwd(),branch,defaultBranch,upstream=UPSTREAM_URL,mergeUpstream=null,repository}){
   const git=(...args)=>execFileSync("git",args,{cwd,encoding:"utf8",stdio:"pipe"}).trim();
   if(!defaultBranch)throw new Error("Missing default branch");
   if(branch!==defaultBranch && branch!==VALIDATION_BRANCH)throw new Error(`同步只更新預設分支 ${defaultBranch} 或驗證分支 ${VALIDATION_BRANCH}。`);
@@ -36,8 +61,8 @@ export async function syncRelease({cwd=process.cwd(),branch,defaultBranch,upstre
   const target=git("rev-parse","FETCH_HEAD");
   const found=spawnSync("git",["ls-remote","--exit-code","--heads","origin",`refs/heads/${branch}`],{cwd,encoding:"utf8"});
   if(![0,2].includes(found.status))throw new Error("無法確認自己的分支，停止同步。");
-  const push=()=>{
-    try{git("push","origin",`${target}:refs/heads/${branch}`);}
+  const push=(sha=target)=>{
+    try{git("push","origin",`${sha}:refs/heads/${branch}`);}
     catch(error){throw pushFailure(error);}
   };
   if(found.status===2){
@@ -51,7 +76,15 @@ export async function syncRelease({cwd=process.cwd(),branch,defaultBranch,upstre
   if(previous===target || ancestor(target,previous)){
     return {updated:false,sha:previous,branch,reason:previous===target?"已是最新正式版，不需同步。":"已包含最新正式版，另有自己的修改，不需同步。"};
   }
-  if(ancestor(previous,target)){
+  const fastForward=ancestor(previous,target);
+  if(branch===defaultBranch && git("ls-tree",previous,"--",configPath) &&
+    (!fastForward || git("diff","--name-only",previous,target,"--",configPath))){
+    if(repository)await checkParent(repository,branch);
+    const sha=mergeKeepingConfig(cwd,previous,target);
+    push(sha);
+    return {updated:true,sha,branch,reason:"已合併上游正式版並保留自己的 cloud-save-config.json。"};
+  }
+  if(fastForward){
     push();
     return {updated:true,sha:target,branch,reason:`已把 ${branch} 更新到上游正式版 ${target}。`};
   }
@@ -73,13 +106,17 @@ async function github(method,path,body){
 
 // GitHub's own Sync fork merge. Only used when this fork's parent is the
 // upstream project, so a fork of a fork never merges from an unexpected source.
-export async function githubMergeUpstream(repository,branch,request=github){
+async function checkParent(repository,branch,request=github){
   if(!process.env.GH_TOKEN && request===github)throw new Error("Missing sync credential");
   const repo=await request("GET",`/repos/${repository}`);
   if(!repo.ok)throw new Error(`GitHub HTTP ${repo.status} while reading this fork`);
   if(repo.data?.parent?.full_name?.toLowerCase()!==UPSTREAM_REPOSITORY.toLowerCase()){
     throw needsPlayer(`${branch} 有自己的修改，而且這個 fork 不是直接 fork 自 ${UPSTREAM_REPOSITORY}，Auto Sync 不會自動合併。${SYNC_FORK_HINT}`);
   }
+}
+
+export async function githubMergeUpstream(repository,branch,request=github){
+  await checkParent(repository,branch,request);
   const result=await request("POST",`/repos/${repository}/merge-upstream`,{branch});
   if(result.status===409)throw needsPlayer(`${branch} 的修改和上游正式版有衝突，Auto Sync 不會覆蓋。${SYNC_FORK_HINT}`);
   if(!result.ok){
